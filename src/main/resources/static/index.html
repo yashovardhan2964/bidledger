@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>BidLedger</title>
+    <script src="https://cdn.jsdelivr.net/npm/sockjs-client@1/dist/sockjs.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@stomp/stompjs@7/bundles/stomp.umd.min.js"></script>
+    <style>
+        body { font-family: Arial, sans-serif; max-width: 700px; margin: 40px auto; padding: 0 20px; background: #f5f5f5; }
+        .card { background: white; padding: 20px; border-radius: 8px; margin-bottom: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+        input, button { padding: 8px; margin: 5px 0; width: 100%; box-sizing: border-box; font-size: 15px; }
+        button { background: #2563eb; color: white; border: none; border-radius: 4px; cursor: pointer; }
+        button:hover { background: #1d4ed8; }
+        button.danger { background: #dc2626; }
+        button.danger:hover { background: #b91c1c; }
+        .auction-item { padding: 10px; border-bottom: 1px solid #eee; cursor: pointer; }
+        .auction-item:hover { background: #f9fafb; }
+        .tag { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: #e5e7eb; }
+        .hidden { display: none; }
+        .error { color: #b91c1c; font-size: 14px; min-height: 18px; }
+        .highest-bid { font-size: 24px; font-weight: bold; color: #16a34a; }
+        label { font-size: 13px; color: #555; display: block; margin-top: 6px; }
+    </style>
+</head>
+<body>
+
+<h1>BidLedger 🔨</h1>
+
+<!-- LOGIN / REGISTER -->
+<div id="authSection" class="card">
+    <h3>Login</h3>
+    <input type="email" id="loginEmail" placeholder="Email">
+    <input type="password" id="loginPassword" placeholder="Password">
+    <button onclick="login()">Login</button>
+    <hr>
+    <h3>Register</h3>
+    <input type="text" id="regName" placeholder="Name">
+    <input type="email" id="regEmail" placeholder="Email">
+    <input type="password" id="regPassword" placeholder="Password (min 6 characters)">
+    <button onclick="register()">Register</button>
+    <p class="error" id="authError"></p>
+</div>
+
+<!-- LOGGED IN INFO -->
+<div id="userInfo" class="card hidden">
+    <p>Logged in as: <b id="userName"></b> (<span id="userRole"></span>)</p>
+    <button onclick="logout()">Logout</button>
+</div>
+
+<!-- AUCTION LIST -->
+<div id="auctionListSection" class="card hidden">
+    <h3>Auctions</h3>
+    <div id="auctionList"></div>
+    <button onclick="loadAuctions()">Refresh List</button>
+</div>
+
+<!-- CREATE AUCTION (ADMIN ONLY) -->
+<div id="adminBox" class="card hidden">
+    <h3>Create auction (admin)</h3>
+    <input id="aName" placeholder="Item name">
+    <input id="aDesc" placeholder="Description">
+    <input id="aPrice" type="number" step="0.01" placeholder="Starting price">
+    <input id="aInc" type="number" step="0.01" placeholder="Minimum increment">
+    <label for="aFrom">Start time (must be a couple of minutes in the future)</label>
+    <input id="aFrom" type="datetime-local">
+    <label for="aTo">End time</label>
+    <input id="aTo" type="datetime-local">
+    <button onclick="createAuction()">Create</button>
+    <p class="error" id="aErr"></p>
+</div>
+
+<!-- AUCTION DETAIL + BID -->
+<div id="auctionDetailSection" class="card hidden">
+    <h3 id="detailItemName"></h3>
+    <p id="detailDescription"></p>
+    <p>Status: <span class="tag" id="status"></span></p>
+    <p>Current Highest Bid: <span class="highest-bid" id="highestBid">-</span></p>
+    <p>Highest Bidder: <b id="highestBidder">-</b></p>
+
+    <input type="number" id="bidAmount" placeholder="Your bid amount" step="0.01">
+    <button onclick="placeBid()">Place Bid</button>
+    <p class="error" id="bidError"></p>
+
+    <h4>Bid History</h4>
+    <div id="bidHistory"></div>
+
+    <button id="delBtn" class="danger hidden" onclick="deleteAuction()">Delete auction</button>
+    <button onclick="backToList()">Back to List</button>
+</div>
+
+<script>
+    // Khali string = jis server se page khula hai usi se baat karo (local aur Render dono mein chalta hai)
+    const API_BASE = '';
+    let token = localStorage.getItem('token');
+    let currentUser = JSON.parse(localStorage.getItem('user') || 'null');
+    let currentAuctionId = null;
+    let stompClient = null;
+
+    const el = id => document.getElementById(id);
+
+    // User ka likha text HTML mein daalne se pehle escape karo (XSS se bachne ke liye)
+    const esc = s => String(s ?? '').replace(/[&<>"']/g,
+        c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+    function isAdmin() {
+        return currentUser && currentUser.role === 'ADMIN';
+    }
+
+    // ---------- AUTH ----------
+
+    async function register() {
+        const res = await fetch(`${API_BASE}/api/auth/register`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                name: el('regName').value,
+                email: el('regEmail').value,
+                password: el('regPassword').value
+            })
+        });
+
+        if (res.ok) {
+            saveSession(await res.json());
+        } else {
+            const err = await res.json().catch(() => ({}));
+            el('authError').innerText = err.error || 'Registration failed';
+        }
+    }
+
+    async function login() {
+        const res = await fetch(`${API_BASE}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                email: el('loginEmail').value,
+                password: el('loginPassword').value
+            })
+        });
+
+        if (res.ok) {
+            saveSession(await res.json());
+        } else {
+            el('authError').innerText = 'Login failed - check credentials';
+        }
+    }
+
+    function saveSession(data) {
+        token = data.token;
+        currentUser = { name: data.name, role: data.role, userId: data.userId };
+        localStorage.setItem('token', token);
+        localStorage.setItem('user', JSON.stringify(currentUser));
+        updateUIForLogin();
+        loadAuctions();
+    }
+
+    function logout() {
+        localStorage.removeItem('token');
+        localStorage.removeItem('user');
+        token = null;
+        currentUser = null;
+        location.reload();
+    }
+
+    function updateUIForLogin() {
+        el('authSection').classList.add('hidden');
+        el('userInfo').classList.remove('hidden');
+        el('auctionListSection').classList.remove('hidden');
+        el('userName').innerText = currentUser.name;
+        el('userRole').innerText = currentUser.role;
+        if (isAdmin()) {
+            el('adminBox').classList.remove('hidden');
+        }
+    }
+
+    // ---------- AUCTIONS ----------
+
+    async function loadAuctions() {
+        const res = await fetch(`${API_BASE}/api/auctions`);
+        const auctions = await res.json().catch(() => []);
+
+        const listDiv = el('auctionList');
+        listDiv.innerHTML = '';
+
+        (Array.isArray(auctions) ? auctions : []).forEach(a => {
+            const div = document.createElement('div');
+            div.className = 'auction-item';
+            div.innerHTML = `<strong>${esc(a.itemName)}</strong> <span class="tag">${esc(a.status)}</span><br>`
+                + `Highest: ${a.currentHighestBid ?? a.startingPrice}`;
+            div.onclick = () => openAuction(a.id);
+            listDiv.appendChild(div);
+        });
+    }
+
+    async function createAuction() {
+        const from = el('aFrom').value;
+        const to = el('aTo').value;
+        const errEl = el('aErr');
+
+        if (!from || !to) {
+            errEl.innerText = 'Pick start and end time';
+            return;
+        }
+
+        const res = await fetch(`${API_BASE}/api/auctions`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${token}`
+            },
+            body: JSON.stringify({
+                itemName: el('aName').value,
+                description: el('aDesc').value,
+                startingPrice: parseFloat(el('aPrice').value),
+                minIncrement: parseFloat(el('aInc').value),
+                // datetime-local tumhara local (IST) time hota hai, toISOString() use UTC bana deta hai
+                startTime: new Date(from).toISOString(),
+                endTime: new Date(to).toISOString()
+            })
+        });
+
+        if (res.ok) {
+            errEl.innerText = '';
+            ['aName', 'aDesc', 'aPrice', 'aInc', 'aFrom', 'aTo'].forEach(id => el(id).value = '');
+            loadAuctions();
+        } else {
+            const err = await res.json().catch(() => ({}));
+            errEl.innerText = err.error
+                || 'Could not create auction. Start must be in the future, end after start, and you must be ADMIN.';
+        }
+    }
+
+    async function openAuction(id) {
+        currentAuctionId = id;
+        el('auctionListSection').classList.add('hidden');
+        el('adminBox').classList.add('hidden');
+        el('auctionDetailSection').classList.remove('hidden');
+        el('bidError').innerText = '';
+        el('delBtn').classList.toggle('hidden', !isAdmin());
+
+        await refreshAuctionDetail();
+        await loadBidHistory();
+        connectWebSocket(id);
+    }
+
+    async function refreshAuctionDetail() {
+        const res = await fetch(`${API_BASE}/api/auctions/${currentAuctionId}`);
+        const a = await res.json();
+
+        el('detailItemName').innerText = a.itemName;
+        el('detailDescription').innerText = a.description || '';
+        el('status').innerText = a.status;
+        el('highestBid').innerText = a.currentHighestBid ?? a.startingPrice;
+        el('highestBidder').innerText = a.currentHighestBidderName || 'No bids yet';
+    }
+
+    async function loadBidHistory() {
+        const res = await fetch(`${API_BASE}/api/auctions/${currentAuctionId}/bids`);
+        const bids = await res.json().catch(() => []);
+
+        const historyDiv = el('bidHistory');
+        historyDiv.innerHTML = '';
+        (Array.isArray(bids) ? bids : []).forEach(b => {
+            const p = document.createElement('p');
+            p.innerText = `${b.bidderName}: ${b.amount} at ${new Date(b.placedAt).toLocaleTimeString()}`;
+            historyDiv.appendChild(p);
+        });
+    }
+
+    async function placeBid() {
+        const amount = parseFloat(el('bidAmount').value);
+        if (!amount) {
+            el('bidError').innerText = 'Enter an amount';
+            return;
+        }
+        const idempotencyKey = crypto.randomUUID();
+
+        const res = await fetch(`${API_BASE}/api/auctions/${currentAuctionId}/bids`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${token}`
+            },
+            body: JSON.stringify({ amount, idempotencyKey })
+        });
+
+        if (res.ok) {
+            el('bidError').innerText = '';
+            el('bidAmount').value = '';
+            await refreshAuctionDetail();
+            await loadBidHistory();
+        } else if (res.status === 401 || res.status === 403) {
+            el('bidError').innerText = 'Session expired. Please logout and login again.';
+        } else {
+            const err = await res.json().catch(() => ({}));
+            el('bidError').innerText = err.error || 'Bid failed';
+        }
+    }
+
+    async function deleteAuction() {
+        if (!confirm('Delete this auction?')) return;
+
+        const res = await fetch(`${API_BASE}/api/auctions/${currentAuctionId}`, {
+            method: 'DELETE',
+            headers: { 'Authorization': `Bearer ${token}` }
+        });
+
+        if (res.ok) {
+            backToList();
+        } else {
+            const err = await res.json().catch(() => ({}));
+            el('bidError').innerText = err.error || 'Delete failed';
+        }
+    }
+
+    function backToList() {
+        if (stompClient) stompClient.deactivate();
+        el('auctionDetailSection').classList.add('hidden');
+        el('auctionListSection').classList.remove('hidden');
+        if (isAdmin()) el('adminBox').classList.remove('hidden');
+        loadAuctions();
+    }
+
+    // ---------- WEBSOCKET ----------
+
+    function connectWebSocket(auctionId) {
+        if (stompClient) stompClient.deactivate();
+
+        const socket = new SockJS(`${API_BASE}/ws`);
+        stompClient = new StompJs.Client({ webSocketFactory: () => socket });
+
+        stompClient.onConnect = () => {
+            stompClient.subscribe(`/topic/auctions/${auctionId}`, (message) => {
+                const data = JSON.parse(message.body);
+                el('highestBid').innerText = data.currentHighestBid;
+                el('highestBidder').innerText = data.currentHighestBidderName;
+                loadBidHistory();
+            });
+        };
+
+        stompClient.activate();
+    }
+
+    // ---------- INIT ----------
+
+    if (token && currentUser) {
+        updateUIForLogin();
+        loadAuctions();
+    }
+</script>
+</body>
+</html>

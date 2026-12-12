@@ -1,0 +1,34 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: bidledger-db
+    environment:
+      POSTGRES_DB: bidledger
+      POSTGRES_USER: bidledger
+      POSTGRES_PASSWORD: bidledger
+    ports:
+      - "5432:5432"
+    volumes:
+      - bidledger-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bidledger -d bidledger"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    container_name: bidledger-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/bidledger
+      SPRING_DATASOURCE_USERNAME: bidledger
+      SPRING_DATASOURCE_PASSWORD: bidledger
+      JWT_SECRET: local-docker-secret-change-me-at-least-32-characters-long
+    ports:
+      - "8080:8080"
+
+volumes:
+  bidledger-data:
