@@ -2,6 +2,44 @@
 
 A concurrency-safe, single-item auction system built with Spring Boot, designed to demonstrate real backend engineering — optimistic locking, idempotency, scheduled state transitions, and real-time updates via WebSocket.
 
+## Screenshots
+
+### Live bid updates
+An admin and a user bid on the same auction; both windows update without a page refresh.
+
+![Live bid update across two browser windows](docs/screenshots/03-live-bid-update.gif)
+
+### Login and registration
+![Login and register page](docs/screenshots/01-login.png)
+
+### Role-based views
+Only admins see the form to create auctions.
+
+| Admin | User |
+|---|---|
+| ![Admin auction list with create form](docs/screenshots/02-auction-list-admin.png) | ![User auction list](docs/screenshots/02b-auction-list-user.png) |
+
+### Bid history
+Every accepted bid is listed with the bidder, amount and time.
+
+![Auction detail with bid history](docs/screenshots/04-bid-history.png)
+
+### Bid validation
+
+| Bid below the minimum increment | Highest bidder bidding again |
+|---|---|
+| ![Error for a bid that is too low](docs/screenshots/05a-bid-too-low.png) | ![Error for outbidding yourself](docs/screenshots/05b-self-outbid.png) |
+
+### Concurrency test
+`ConcurrentBiddingTest` passing (50 concurrent bidding threads).
+
+![Concurrency test passing](docs/screenshots/06-concurrency-test.png)
+
+### Running with Docker Compose
+The app and PostgreSQL run as two containers.
+
+![Docker Compose containers running](docs/screenshots/07-docker-compose.png)
+
 ## Problem it solves
 
 Naive auction systems have a classic race condition: two users bidding the same amount at nearly the same time can both pass validation and both "win," leading to a lost update. BidLedger solves this using **optimistic concurrency control** with automatic retry, verified under real concurrent load using Testcontainers.
