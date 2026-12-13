@@ -17,6 +17,37 @@ Naive auction systems have a classic race condition: two users bidding the same 
 - **Testcontainers + JUnit 5** — concurrency verified against a real Postgres instance, not mocks
 - **Docker + Docker Compose** — containerized local development and deployment
 
+  ## Architecture
+
+```mermaid
+flowchart TD
+    Browser["Browser (HTML/JS)"]
+    Filter["JwtAuthFilter (Spring Security)"]
+    Controllers["Controllers: Auth, Auction, Bid"]
+    BidService["BidService: idempotency check + retry loop"]
+    BidTx["BidTransactionService: validate, update auction, insert bid (one transaction)"]
+    Broadcast["BidBroadcastService"]
+    Broker["STOMP broker /topic/auctions/{id}"]
+    Repos["Spring Data JPA repositories"]
+    DB[("PostgreSQL")]
+    Sched["AuctionLifecycleScheduler (@Scheduled)"]
+
+    Browser -->|"REST + JWT"| Filter --> Controllers
+    Controllers --> BidService --> BidTx --> Repos --> DB
+    BidService -->|"after commit"| Broadcast --> Broker -->|"live push"| Browser
+    Sched --> Repos
+```
+
+**Layers:** controllers handle HTTP only, services hold the business rules and concurrency logic, repositories talk to PostgreSQL.
+
+**How a bid is placed:**
+1. Check the idempotency key. If it was already used, return the original bid.
+2. `BidTransactionService` validates (auction active, amount at least highest + increment, not self-outbid), updates the auction and inserts the bid in one transaction.
+3. The auction row has a `@Version` column. If another bid committed first, the update fails and `BidService` retries with fresh data (max 5 attempts, with backoff).
+4. After a successful commit, the new highest bid is pushed to all subscribers of that auction over WebSocket.
+
+**Data model:** `users`, `auctions` (has `version`, current highest bid and bidder), `bids` (append-only, unique `idempotency_key`).
+
 ## Key Engineering Decisions
 
 - **Optimistic locking over pessimistic locking** — bid contention is bursty, not constant, so paying a lock cost on every write would hurt throughput. Optimistic locking only costs something when a real conflict happens, with retry + backoff handling the rare collision.
